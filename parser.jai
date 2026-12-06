@@ -7,6 +7,7 @@ Parser :: struct(User_Data_Type: Type) {
     inside_proc_call: bool;
     inside_type_inst: bool;
     inside_for_modifier: bool;
+    inside_if_condition: bool;
 
     depth: s64;
     depth_limit_reported: bool;
@@ -94,12 +95,14 @@ Node :: struct {
         DIRECTIVE_FILEPATH;
         DIRECTIVE_LINE;
         DIRECTIVE_THROUGH;
-        DIRECTIVE_SCOPE;
+        DIRECTIVE_SET_SCOPE;
         DIRECTIVE_COMPILE_TIME;
         DIRECTIVE_DISCARD;
         DIRECTIVE_EXISTS;
         DIRECTIVE_CONTEXT;
         DIRECTIVE_STRING;
+        DIRECTIVE_GET_SCOPE;
+        DIRECTIVE_BIND_SCOPE;
 
         NOTE;
     }
@@ -195,6 +198,7 @@ Return :: struct {
     kind = .RETURN;
 
     backticked: bool;
+    invoker: bool; // return,invoker
     returns: []*Node;
 }
 
@@ -257,6 +261,7 @@ Defer :: struct {
     kind = .DEFER;
     expression: *Node;
     backticked: bool;
+    scope: *Node; // defer,scope(scope)
 }
 
 While :: struct {
@@ -463,17 +468,17 @@ Directive_Load :: struct {
     file: string;
 }
 
-Directive_Scope :: struct {
+Directive_Set_Scope :: struct {
     using #as node: Node;
-    kind = .DIRECTIVE_SCOPE;
+    kind = .DIRECTIVE_SET_SCOPE;
 
-    Scope_Kind :: enum u8 {
+    Scope_Set_Kind :: enum u8 {
         EXPORT;
         FILE;
         MODULE;
     }
 
-    scope_kind: Scope_Kind;
+    scope_kind: Scope_Set_Kind;
     members: [] *Node;
 }
 
@@ -982,6 +987,35 @@ Directive_Exists :: struct {
     expression: *Node;
 }
 
+Directive_Get_Scope :: struct {
+    using #as node: Node;
+    kind = .DIRECTIVE_GET_SCOPE;
+
+    Scope_Get_Kind :: enum u8 {
+        CURRENT;   // #scope_current
+        IDENT;     // #scope_ident
+        ARGUMENTS; // #scope_arguments
+        RETURNS;   // #scope_returns
+        CONSTANTS; // #scope_constants
+        BODY;      // #scope_body
+        PARENT;    // #scope_parent
+        CALLER;    // #scope_caller
+        MAKE;      // #scope_make
+    }
+
+    scope_kind: Scope_Get_Kind;
+    argument: *Node;
+}
+
+// #scope_bind(scope)(ident, ident, ...)
+Directive_Bind_Scope :: struct {
+    using #as node: Node;
+    kind = .DIRECTIVE_BIND_SCOPE;
+
+    scope: *Node;
+    idents: []*Node;
+}
+
 Array_Type :: struct {
     using #as node: Node;
     kind = .ARRAY_TYPE;
@@ -1005,6 +1039,7 @@ Push_Context :: struct {
 
     backticked: bool;
     defer_pop: bool;
+    defer_pop_scope: *Node; // push_context,defer_pop(scope)
     pushed: *Node;
     block: *Block;
 }
@@ -1065,7 +1100,7 @@ parse :: (parser: *Parser, parent: *Node, no_comma_separated := false) -> *Node 
         if kind == .WHILE return true;
         if kind == .COMPOUND_DECLARATION return true;
         if kind == .DECLARATION return true;
-        if kind == .DIRECTIVE_SCOPE return true;
+        if kind == .DIRECTIVE_SET_SCOPE return true;
         // if kind == .STRUCT return true;
         // if kind == .ENUM return true;
         // if kind == .UNION return true;
@@ -1349,6 +1384,11 @@ set_end_location :: (parser: *Parser, using node: *Node, from_node: *Node) {
 delimited :: (parser: *Parser, open: Token.Kind, close: Token.Kind, separator: Token.Kind = 0, parent: *Node) -> []*Node {
     nodes: [..]*Node;
 
+    // Nested brackets can't end with the switch block
+    saved_inside_if_condition := parser.inside_if_condition;
+    parser.inside_if_condition = false;
+    defer parser.inside_if_condition = saved_inside_if_condition;
+
     eat_token(parser.lexer, open);
 
     while !end(parser.lexer) {
@@ -1380,6 +1420,11 @@ delimited_arguments :: (parser: *Parser, parent: *Node) -> []*Node {
 
 parse_until :: (parser: *Parser, stop: (token: *Token) -> bool, separator: Token.Kind = 0, parent: *Node) -> []*Node {
     nodes: [..]*Node;
+
+    // Arguments and literal bodies cant end with the switch block
+    saved_inside_if_condition := parser.inside_if_condition;
+    parser.inside_if_condition = false;
+    defer parser.inside_if_condition = saved_inside_if_condition;
 
     while !end(parser.lexer) {
         token := peek_token(parser.lexer);
@@ -2429,7 +2474,17 @@ is_dotless_array_literal :: (lexer: *Lexer) -> bool {
     }
 
     next := index + 1;
-    return next >= lexer.tokens.count || !starts_expression(lexer.tokens[next].kind);
+    if next >= lexer.tokens.count {
+        return true;
+    }
+
+    // [x] { ... } is not valid (the compiler wants a type after [x]) but no type starts with "{" so we keep the block for the enclosing if / for / while...
+    if lexer.tokens[next].kind == #char "{" {
+        lexer.has_syntax_errors = true;
+        return true;
+    }
+
+    return !starts_expression(lexer.tokens[next].kind);
 }
 
 starts_expression :: (kind: Token.Kind) -> bool {
@@ -2568,9 +2623,20 @@ parse_directive :: (parser: *Parser) -> *Node {
         case "library";             return parse_directive_library(parser, false);
         case "system_library";      return parse_directive_library(parser, true);
 
-        case "scope_export";        return parse_directive_scope(parser, .EXPORT);
-        case "scope_file";          return parse_directive_scope(parser, .FILE);
-        case "scope_module";        return parse_directive_scope(parser, .MODULE);
+        case "scope_export";        return parse_directive_set_scope(parser, .EXPORT);
+        case "scope_file";          return parse_directive_set_scope(parser, .FILE);
+        case "scope_module";        return parse_directive_set_scope(parser, .MODULE);
+
+        case "scope_current";       return parse_directive_get_scope(parser, .CURRENT);
+        case "scope_ident";         return parse_directive_get_scope(parser, .IDENT);
+        case "scope_arguments";     return parse_directive_get_scope(parser, .ARGUMENTS);
+        case "scope_returns";       return parse_directive_get_scope(parser, .RETURNS);
+        case "scope_constants";     return parse_directive_get_scope(parser, .CONSTANTS);
+        case "scope_body";          return parse_directive_get_scope(parser, .BODY);
+        case "scope_parent";        return parse_directive_get_scope(parser, .PARENT);
+        case "scope_caller";        return parse_directive_get_scope(parser, .CALLER);
+        case "scope_make";          return parse_directive_get_scope(parser, .MAKE);
+        case "scope_bind";          return parse_directive_bind_scope(parser);
 
         case "asm";                 return parse_inline_assembly(parser);
         case "if";                  return parse_if(parser, .IF, true);
@@ -3082,9 +3148,9 @@ parse_directive_discard :: (parser: *Parser) -> *Directive_Discard {
 // @TODO: Consider this...
 // We currently wrap scoped stuff in another node but we could maybe just flag
 // Directives that they are exported in some scope instead of wrapping it with new node...
-parse_directive_scope :: (parser: *Parser, scope_kind: Directive_Scope.Scope_Kind) -> *Directive_Scope {
-    directive_scope := New(Directive_Scope);
-    directive_scope.scope_kind = scope_kind;
+parse_directive_set_scope :: (parser: *Parser, scope_kind: Directive_Set_Scope.Scope_Set_Kind) -> *Directive_Set_Scope {
+    directive_set_scope := New(Directive_Set_Scope);
+    directive_set_scope.scope_kind = scope_kind;
 
     members: [..]*Node;
 
@@ -3102,14 +3168,65 @@ parse_directive_scope :: (parser: *Parser, scope_kind: Directive_Scope.Scope_Kin
     }
 
     while !end(parser.lexer) && !is_token(parser.lexer, is_token_end_of_scope_directive) {
-        node := parse(parser, directive_scope);
+        node := parse(parser, directive_set_scope);
         if !node continue; // Skip null nodes...
         array_add(*members, node);
     }
 
-    directive_scope.members = members;
+    directive_set_scope.members = members;
 
-    return directive_scope;
+    return directive_set_scope;
+}
+
+parse_directive_get_scope :: (parser: *Parser, scope_kind: Directive_Get_Scope.Scope_Get_Kind) -> *Node {
+    directive_get_scope := New(Directive_Get_Scope);
+    directive_get_scope.scope_kind = scope_kind;
+
+    // The directive token is already eaten. We need to set the location
+    // here because the postfix operators can wrap this node.
+    set_start_location(parser, directive_get_scope, peek_token(parser.lexer, -1));
+
+    if scope_kind != .CURRENT && scope_kind != .CALLER && is_token(parser.lexer, #char "(") {
+        directive_get_scope.argument = parse_scope_argument(parser, directive_get_scope);
+    }
+
+    set_end_location(parser, directive_get_scope, peek_token(parser.lexer, -1));
+
+    return parse_postfix_operators(parser, directive_get_scope);
+}
+
+parse_directive_bind_scope :: (parser: *Parser) -> *Directive_Bind_Scope {
+    directive_bind_scope := New(Directive_Bind_Scope);
+
+    if is_token(parser.lexer, #char "(") {
+        directive_bind_scope.scope = parse_scope_argument(parser, directive_bind_scope);
+    }
+
+    if is_token(parser.lexer, #char "(") {
+        directive_bind_scope.idents = delimited(parser, #char "(", #char ")", #char ",", directive_bind_scope);
+    }
+
+    return directive_bind_scope;
+}
+
+// (scope) in #scope_parent(scope), #scope_bind(scope)(...), defer,scope(scope), push_context,defer_pop(scope)
+parse_scope_argument :: (parser: *Parser, parent: *Node) -> *Node {
+    scope: *Node;
+
+    saved_inside_if_condition := parser.inside_if_condition;
+    parser.inside_if_condition = false;
+
+    eat_token(parser.lexer, #char "(");
+
+    if !is_token(parser.lexer, #char ")") {
+        scope = parse(parser, parent);
+    }
+
+    eat_token(parser.lexer, #char ")");
+
+    parser.inside_if_condition = saved_inside_if_condition;
+
+    return scope;
 }
 
 parse_identifier :: (parser: *Parser, ident_token: *Token) -> *Identifier {
@@ -3158,6 +3275,7 @@ parse_array_or_struct_literal :: (parser: *Parser, type: *Node) -> *Node {
                 set_start_location(parser, literal, struct_begin_token);
         }
     }
+
     set_end_location(parser, literal, peek_token(parser.lexer, -1));
 
     return parse_postfix_operators(parser, literal);
@@ -3213,7 +3331,10 @@ parse_array_subscript :: (parser: *Parser, expression: *Node) -> *Node {
     eat_token(parser.lexer, #char "[");
 
     if !is_token(parser.lexer, #char "]") {
+        saved_inside_if_condition := parser.inside_if_condition;
+        parser.inside_if_condition = false;
         array_subscript.subscript = parse(parser, array_subscript);
+        parser.inside_if_condition = saved_inside_if_condition;
     }
 
     end_token := eat_token(parser.lexer, #char "]");
@@ -3480,7 +3601,8 @@ parse_binary_operation :: (parser: *Parser, left: *Node) -> *Node {
         set_start_location(parser, binary_operation, result);
         result = binary_operation;
 
-        if is_token(parser.lexer, #char "{") && operation == .IS_EQUAL {
+        // if x == { ... } is a switch, everywhere else the braces are a dotless struct literal.
+        if is_token(parser.lexer, #char "{") && operation == .IS_EQUAL && parser.inside_if_condition {
             set_end_location(parser, binary_operation, op);
             return result;
         }
@@ -3508,6 +3630,12 @@ parse_return :: (parser: *Parser, parent_is_code := false) -> *Node {
     _return := New(Return);
     return_token := eat_token(parser.lexer, .KEYWORD_RETURN);
     _return.backticked = return_token.backticked;
+
+    // return,invoker
+    if maybe_eat_token(parser.lexer, #char ",") {
+        modifier_token := eat_token(parser.lexer, .IDENTIFIER);
+        _return.invoker = modifier_token.string_value == "invoker";
+    }
 
     condition: (*Token) -> bool;
     if parent_is_code {
@@ -3540,6 +3668,15 @@ parse_defer :: (parser: *Parser) -> *Node {
     defer_token := eat_token(parser.lexer, .KEYWORD_DEFER);
 
     _defer.backticked = defer_token.backticked;
+
+    // defer,scope(scope)
+    if maybe_eat_token(parser.lexer, #char ",") {
+        modifier_token := eat_token(parser.lexer, .IDENTIFIER);
+
+        if modifier_token.string_value == "scope" && is_token(parser.lexer, #char "(") {
+            _defer.scope = parse_scope_argument(parser, _defer);
+        }
+    }
 
     if !is_token(parser.lexer, #char ";") {
         _defer.expression = parse(parser, _defer);
@@ -3666,7 +3803,10 @@ parse_if :: (parser: *Parser, kind: If.If_Kind = .UNKNOWN, compile_time := false
         _if.marked_as_complete = true;
     }
 
+    saved_inside_if_condition := parser.inside_if_condition;
+    parser.inside_if_condition = true;
     _if.condition = parse(parser, _if);
+    parser.inside_if_condition = saved_inside_if_condition;
 
     switch := false;
 
@@ -3882,6 +4022,11 @@ parse_push_context :: (parser: *Parser) -> *Push_Context {
     if maybe_eat_token(parser.lexer, #char ",") {
         modifier_token := eat_token(parser.lexer, .IDENTIFIER);
         _push_context.defer_pop = modifier_token.string_value == "defer_pop";
+    }
+
+    // push_context,defer_pop(scope) pushed;
+    if _push_context.defer_pop && is_token(parser.lexer, #char "(") {
+        _push_context.defer_pop_scope = parse_scope_argument(parser, _push_context);
     }
 
     _push_context.pushed = parse(parser, _push_context);
