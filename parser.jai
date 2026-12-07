@@ -199,6 +199,7 @@ Return :: struct {
 
     backticked: bool;
     invoker: bool; // return,invoker
+    macro_constant: bool; // return,macro_constant
     returns: []*Node;
 }
 
@@ -3631,10 +3632,16 @@ parse_return :: (parser: *Parser, parent_is_code := false) -> *Node {
     return_token := eat_token(parser.lexer, .KEYWORD_RETURN);
     _return.backticked = return_token.backticked;
 
-    // return,invoker
+    // return,invoker or return,macro_constant
     if maybe_eat_token(parser.lexer, #char ",") {
         modifier_token := eat_token(parser.lexer, .IDENTIFIER);
-        _return.invoker = modifier_token.string_value == "invoker";
+
+        if modifier_token.string_value == {
+            case "invoker";
+                _return.invoker = true;
+            case "macro_constant";
+                _return.macro_constant = true;
+        }
     }
 
     condition: (*Token) -> bool;
